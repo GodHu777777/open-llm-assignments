@@ -6,125 +6,155 @@ import pytest
 import torch
 from torch.testing import assert_close
 
-from src import matmul_with_importance
+from src import matmul_with_importance, matmul_with_multi_head
 
-# constants for all toy test cases
-ATOL = 1e-3
-RTOL = 1e-3
+ATOL = 1e-4
+RTOL = 1e-4
 SEED = 42
 DEVICE = "cpu"
 DTYPE = torch.float32
 
 
-# configs for each toy test case
-toy_test_cases = {
-    "case1": {
-        "b": 2,
-        "s": 5,
-        "h": 4,
-        "nh": 2,
-        "e": 3,
-        "top_p": 0.7,
-        "top_k": 2,
-    }
-}
+def _reference_multi_head(input: torch.Tensor, weight: torch.Tensor, num_heads: int) -> torch.Tensor:
+    b, s, h = input.shape
+    e = weight.shape[1]
+    hd = h // num_heads
+    a2 = input.reshape(b, s, num_heads, hd)
+    w2 = weight.reshape(num_heads, hd, e)
+    return torch.einsum("bsnd,nde->bsne", a2, w2)
+
+
+def _importance_mask(probs: torch.Tensor, top_p: float, top_k: int | None) -> torch.Tensor:
+    b, s = probs.shape
+    top_p_mask = probs >= top_p
+    if top_k is None or top_k == s:
+        top_k_mask = torch.ones((b, s), dtype=torch.bool, device=probs.device)
+    else:
+        idx = torch.topk(probs, k=top_k, dim=-1, largest=True, sorted=False).indices
+        top_k_mask = torch.zeros((b, s), dtype=torch.bool, device=probs.device)
+        top_k_mask.scatter_(-1, idx, True)
+    return top_p_mask & top_k_mask
+
+
+def _reference_importance_output(
+    input: torch.Tensor, weight: torch.Tensor, probs: torch.Tensor, num_heads: int, top_p: float, top_k: int | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    mask = _importance_mask(probs, top_p, top_k)
+    selected = input[mask]
+    t, h = selected.shape
+    e = weight.shape[1]
+    hd = h // num_heads
+    a3 = selected.reshape(t, num_heads, hd)
+    w2 = weight.reshape(num_heads, hd, e)
+    out = torch.einsum("tnd,nde->tne", a3, w2)
+    return out, mask
 
 
 @pytest.mark.parametrize(
-    "case_key, case_config",
-    toy_test_cases.items(),
+    "b,s,h,nh,e",
+    [
+        (2, 5, 4, 2, 3),
+        (3, 4, 8, 4, 2),
+        (1, 7, 6, 3, 5),
+    ],
 )
-def test_task1(case_key, case_config):
-    # define hyper parameters
-    b, s, h, nh, e = case_config["b"], case_config["s"], case_config["h"], case_config["nh"], case_config["e"]
-    top_p, top_k = case_config["top_p"], case_config["top_k"]
-    seed = case_config.pop("seed", SEED)
-    atol, rtol = case_config.pop("atol", ATOL), case_config.pop("rtol", RTOL)
-    device, dtype = case_config.pop("device", DEVICE), case_config.pop("dtype", DTYPE)
+def test_task1_multi_head_matmul(b, s, h, nh, e):
+    torch.manual_seed(SEED)
+    input = torch.randn(b, s, h, device=DEVICE, dtype=DTYPE)
+    weight = torch.randn(h, e, device=DEVICE, dtype=DTYPE)
 
-    # construct the necessary tensors
-    torch.manual_seed(seed)
-    input = torch.randn(b, s, h, device=device, dtype=dtype)
-    weight = torch.randn(h, e, device=device, dtype=dtype)
-    probs = torch.rand(b, s, device=device, dtype=dtype)
-    
-    # construct the reference output tensor
-    if case_key == "case1":
-        output_ref = torch.tensor(
-            [[[ 1.2396, -0.1764,  1.4309],
-            [ 0.6918,  0.8920, -1.4501]],
-             
-            [[-0.1983,  0.8432, -0.1518],
-            [ 0.4134,  0.2719,  0.3612]],
- 
-            [[ 0.2324,  0.0611,  0.2771],
-            [-1.4217, -1.0713, -0.6024]]]
-        ).to(device=input.device, dtype=input.dtype)
-        grad_input_ref = torch.tensor(
-            [[
-                [ 0.0000,  0.0000,  0.0000,  0.0000],
-                [ 0.0000,  0.0000,  0.0000,  0.0000],
-                [ 0.6909,  1.1731,  0.3888,  1.2705],
-                [ 0.0000,  0.0000,  0.0000,  0.0000],
-                [ 0.8416,  1.1150,  0.3548,  1.2302]],
-        
-                [[ 0.0000,  0.0000,  0.0000,  0.0000],
-                [ 0.0357, -0.3807, -0.6573, -0.4520],
-                [ 0.0000,  0.0000,  0.0000,  0.0000],
-                [ 0.0000,  0.0000,  0.0000,  0.0000],
-                [ 0.0000,  0.0000,  0.0000,  0.0000]
-            ]]
-        ).to(device=input.device, dtype=input.dtype)
-        grad_weight_ref = torch.tensor(
-            [
-                [-0.1422,  1.6429,  0.9498],
-                [ 2.9748,  2.1973, -0.9576],
-                [ 1.5221, -0.4935, -1.7098],
-                [-1.6458,  1.5943, -0.5922]
-            ]
-        ).to(device=weight.device, dtype=weight.dtype)
-    else:
-        raise ValueError(f"Unknown key for toy test cases: {case_key}")
+    output = matmul_with_multi_head(input=input, weight=weight, num_heads=nh)
+    output_ref = _reference_multi_head(input=input, weight=weight, num_heads=nh)
+    assert_close(output, output_ref, atol=ATOL, rtol=RTOL)
 
-    #----- test if the function works without grad_output -----#
+
+@pytest.mark.parametrize(
+    "b,s,h,nh,e,top_p,top_k",
+    [
+        (2, 5, 4, 2, 3, 0.7, 2),
+        (2, 6, 6, 3, 4, 0.0, None),
+        (3, 4, 8, 2, 2, 1.0, 1),
+    ],
+)
+def test_task2_importance_output_and_mask_behavior(b, s, h, nh, e, top_p, top_k):
+    torch.manual_seed(SEED)
+    input = torch.randn(b, s, h, device=DEVICE, dtype=DTYPE)
+    weight = torch.randn(h, e, device=DEVICE, dtype=DTYPE)
+    probs = torch.rand(b, s, device=DEVICE, dtype=DTYPE)
+
     output, grad_input, grad_weight = matmul_with_importance(
-        input=input, 
-        weight=weight, 
+        input=input,
+        weight=weight,
         probs=probs,
         num_heads=nh,
-        top_p=top_p, 
-        top_k=top_k
+        top_p=top_p,
+        top_k=top_k,
     )
-    
-    # check if the output tensor is correct
-    assert_close(output, output_ref, atol=atol, rtol=rtol)
-    # check if the grad_input tensor is correct
-    assert grad_input is None, "grad_input should be None"
-    # check if the grad_weight tensor is correct
-    assert grad_weight is None, "grad_weight should be None"
-    
-    #----- test if the function works with grad_output -----#
-    torch.manual_seed(seed)
-    # grad_output = torch.randn_like(output)
-    grad_output = torch.randn(output.size(), dtype=output.dtype, device=output.device)
+    output_ref, _ = _reference_importance_output(
+        input=input, weight=weight, probs=probs, num_heads=nh, top_p=top_p, top_k=top_k
+    )
+
+    assert_close(output, output_ref, atol=ATOL, rtol=RTOL)
+    assert grad_input is None
+    assert grad_weight is None
+
+
+def test_task3_gradients_and_no_side_effects():
+    b, s, h, nh, e = 2, 5, 4, 2, 3
+    top_p, top_k = 0.65, 3
+    torch.manual_seed(SEED)
+
+    input = torch.randn(b, s, h, device=DEVICE, dtype=DTYPE)
+    weight = torch.randn(h, e, device=DEVICE, dtype=DTYPE)
+    probs = torch.rand(b, s, device=DEVICE, dtype=DTYPE)
+
+    input_before = input.clone()
+    weight_before = weight.clone()
+    input_req_before = input.requires_grad
+    weight_req_before = weight.requires_grad
+
+    output_ref, mask = _reference_importance_output(
+        input=input, weight=weight, probs=probs, num_heads=nh, top_p=top_p, top_k=top_k
+    )
+    grad_output = torch.randn_like(output_ref)
+
+    input_ref = input.detach().clone().requires_grad_(True)
+    weight_ref = weight.detach().clone().requires_grad_(True)
+    output_ref_for_grad, _ = _reference_importance_output(
+        input=input_ref,
+        weight=weight_ref,
+        probs=probs,
+        num_heads=nh,
+        top_p=top_p,
+        top_k=top_k,
+    )
+    grad_input_ref, grad_weight_ref = torch.autograd.grad(
+        outputs=output_ref_for_grad,
+        inputs=(input_ref, weight_ref),
+        grad_outputs=grad_output,
+    )
+
     output, grad_input, grad_weight = matmul_with_importance(
-        input=input, 
-        weight=weight, 
+        input=input,
+        weight=weight,
         probs=probs,
         grad_output=grad_output,
         num_heads=nh,
-        top_p=top_p, 
-        top_k=top_k
+        top_p=top_p,
+        top_k=top_k,
     )
-    
-    # check if the output tensor is correct
-    assert_close(output, output_ref, atol=atol, rtol=rtol)
-    # check if the grad_input tensor is correct
-    assert_close(grad_input, grad_input_ref, atol=atol, rtol=rtol)
-    # check if the grad_weight tensor is correct
-    assert_close(grad_weight, grad_weight_ref, atol=atol, rtol=rtol)
+
+    assert_close(output, output_ref, atol=ATOL, rtol=RTOL)
+    assert_close(grad_input, grad_input_ref, atol=ATOL, rtol=RTOL)
+    assert_close(grad_weight, grad_weight_ref, atol=ATOL, rtol=RTOL)
+
+    # ensure no in-place mutation or requires_grad side effects.
+    assert_close(input, input_before, atol=0.0, rtol=0.0)
+    assert_close(weight, weight_before, atol=0.0, rtol=0.0)
+    assert input.requires_grad == input_req_before
+    assert weight.requires_grad == weight_req_before
+    assert mask.dtype == torch.bool
 
 
 if __name__ == "__main__":
     pytest.main()
-    
